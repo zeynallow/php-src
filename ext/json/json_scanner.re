@@ -51,6 +51,7 @@
 		if (s->utf8_invalid) { \
 			PHP_JSON_CONDITION_GOTO(STR_P2_BIN); \
 		} else { \
+			s->cursor = php_json_skip_valid_string_bytes(s->cursor, s->limit); \
 			PHP_JSON_CONDITION_GOTO(STR_P2_UTF); \
 		} \
 	} while(0)
@@ -103,6 +104,35 @@ static zend_always_inline php_json_ctype *php_json_skip_plain_string_bytes(
 	}
 #endif
 	while (p < limit && *p >= 0x20 && *p < 0x80 && *p != '"' && *p != '\\') {
+		p++;
+	}
+	return p;
+}
+
+/* The same for the second pass. The string is known to be valid by then, so only '"' and '\\'
+ * matter and multibyte characters can be skipped too. Looks two bytes ahead first, because text
+ * made of \u escapes has only single spaces and the like between them. */
+static zend_always_inline php_json_ctype *php_json_skip_valid_string_bytes(
+		php_json_ctype *p, const php_json_ctype *limit)
+{
+	if (limit - p < 2 || p[0] == '"' || p[0] == '\\' || p[1] == '"' || p[1] == '\\') {
+		return p;
+	}
+#ifdef __SSE2__
+	const __m128i quote = _mm_set1_epi8('"');
+	const __m128i backslash = _mm_set1_epi8('\\');
+
+	while (limit - p >= 16) {
+		const __m128i chunk = _mm_loadu_si128((const __m128i *) p);
+		const int mask = _mm_movemask_epi8(
+			_mm_or_si128(_mm_cmpeq_epi8(chunk, quote), _mm_cmpeq_epi8(chunk, backslash)));
+		if (mask) {
+			return p + zend_ulong_ntz((zend_ulong) mask);
+		}
+		p += 16;
+	}
+#endif
+	while (p < limit && *p != '"' && *p != '\\') {
 		p++;
 	}
 	return p;
@@ -292,19 +322,19 @@ std:
 	}
 	<STR_P1>UTF16_1          {
 		s->str_esc += 5;
-		PHP_JSON_CONDITION_GOTO_STR_P1();
+		PHP_JSON_CONDITION_GOTO(STR_P1);
 	}
 	<STR_P1>UTF16_2          {
 		s->str_esc += 4;
-		PHP_JSON_CONDITION_GOTO_STR_P1();
+		PHP_JSON_CONDITION_GOTO(STR_P1);
 	}
 	<STR_P1>UTF16_3          {
 		s->str_esc += 3;
-		PHP_JSON_CONDITION_GOTO_STR_P1();
+		PHP_JSON_CONDITION_GOTO(STR_P1);
 	}
 	<STR_P1>UTF16_4          {
 		s->str_esc += 8;
-		PHP_JSON_CONDITION_GOTO_STR_P1();
+		PHP_JSON_CONDITION_GOTO(STR_P1);
 	}
 	<STR_P1>UCS2             {
 		s->errcode = PHP_JSON_ERROR_UTF16;
