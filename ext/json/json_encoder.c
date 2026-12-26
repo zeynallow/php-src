@@ -363,52 +363,36 @@ static zend_result php_json_encode_array(smart_str *buf, zval *val, int options,
 }
 /* }}} */
 
-/* Number of leading bytes of s that are copied verbatim by php_json_escape_string()
- * regardless of options, i.e. printable ASCII except " & ' / < > and backslash. */
-static zend_always_inline size_t php_json_verbatim_ascii_len(const char *s, size_t len)
+#ifdef __SSE2__
+/* Number of leading bytes of s that are copied verbatim, looking at whole blocks of 16 only. The
+ * caller handles the rest one by one, so short strings do not pay for this. & ' < > only count as
+ * special when a JSON_HEX_* option may escape them. */
+static zend_always_inline size_t php_json_verbatim_ascii_blocks(const char *s, size_t len, const bool hex)
 {
 	size_t i = 0;
-#ifdef __SSE2__
-	/* Short runs are common in non-Latin text (e.g. a space between words). Check the first
-	 * byte before paying for the vector setup. */
-	if (len == 0) {
-		return 0;
-	} else {
-		const unsigned char c = (unsigned char) s[0];
-		if (c < 0x20 || c >= 0x80 || c == '"' || c == '&' || c == '\'' || c == '/'
-				|| c == '<' || c == '>' || c == '\\') {
-			return 0;
-		}
-	}
 	/* As signed bytes, both control characters (< 0x20) and non-ASCII bytes (>= 0x80) are < 0x20. */
 	const __m128i ctrl_or_high = _mm_set1_epi8(0x20);
 	while (len - i >= 16) {
 		const __m128i chunk = _mm_loadu_si128((const __m128i *) (s + i));
 		__m128i special = _mm_cmpgt_epi8(ctrl_or_high, chunk);
 		special = _mm_or_si128(special, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('"')));
-		special = _mm_or_si128(special, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('&')));
-		special = _mm_or_si128(special, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('\'')));
 		special = _mm_or_si128(special, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('/')));
-		special = _mm_or_si128(special, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('<')));
-		special = _mm_or_si128(special, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('>')));
 		special = _mm_or_si128(special, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('\\')));
+		if (hex) {
+			special = _mm_or_si128(special, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('&')));
+			special = _mm_or_si128(special, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('\'')));
+			special = _mm_or_si128(special, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('<')));
+			special = _mm_or_si128(special, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('>')));
+		}
 		const int mask = _mm_movemask_epi8(special);
 		if (mask) {
 			return i + zend_ulong_ntz((zend_ulong) mask);
 		}
 		i += 16;
 	}
-#endif
-	while (i < len) {
-		const unsigned char c = (unsigned char) s[i];
-		if (c < 0x20 || c >= 0x80 || c == '"' || c == '&' || c == '\'' || c == '/'
-				|| c == '<' || c == '>' || c == '\\') {
-			break;
-		}
-		i++;
-	}
 	return i;
 }
+#endif
 
 /* With JSON_UNESCAPED_UNICODE, a well-formed UTF-8 sequence is copied verbatim unless it encodes
  * U+2028/U+2029 and JSON_UNESCAPED_LINE_TERMINATORS is not set. Returns the length of such a
@@ -479,16 +463,28 @@ static zend_always_inline zend_result php_json_escape_string_ex(
 
 	pos = 0;
 
+	/* Only treat & ' < > as special if they may have to be escaped */
+	static const uint32_t charmaps[2][8] = {
+		{0xffffffff, 0x00008004, 0x10000000, 0x00000000,
+			0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff},
+		{0xffffffff, 0x500080c4, 0x10000000, 0x00000000,
+			0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff}};
+	const bool hex = (options & (PHP_JSON_HEX_TAG | PHP_JSON_HEX_AMP | PHP_JSON_HEX_APOS)) != 0;
+	const uint32_t *charmap = charmaps[hex];
+
 	do {
-		static const uint32_t charmap[8] = {
-			0xffffffff, 0x500080c4, 0x10000000, 0x00000000,
-			0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff};
 
 		unsigned int us = (unsigned char)s[pos];
 		if (EXPECTED(!ZEND_BIT_TEST(charmap, us))) {
-			verbatim = 1 + php_json_verbatim_ascii_len(s + pos + 1, len - 1);
-			pos += verbatim;
-			len -= verbatim;
+			pos++;
+			len--;
+#ifdef __SSE2__
+			if (len >= 16 && !ZEND_BIT_TEST(charmap, (unsigned char) s[pos])) {
+				verbatim = php_json_verbatim_ascii_blocks(s + pos, len, hex);
+				pos += verbatim;
+				len -= verbatim;
+			}
+#endif
 			if (len == 0) {
 				smart_str_appendl(buf, s, pos);
 				break;
