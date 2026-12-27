@@ -185,8 +185,7 @@ static zend_always_inline int php_json_hex4_to_int(const php_json_ctype *p)
 	(((uint32_t) (p)[0] << 24) | ((uint32_t) (p)[1] << 16) | ((uint32_t) (p)[2] << 8) | (p)[3])
 
 /* First string pass: move the cursor over everything that is valid and simple. It stops in front of
- * whatever is left to the state machine: the closing quote, errors, four byte characters and
- * surrogates. */
+ * whatever is left to the state machine: the closing quote, errors and escaped surrogates. */
 static zend_never_inline void php_json_scanner_check_string(php_json_scanner *s)
 {
 	php_json_ctype *p = s->cursor;
@@ -225,6 +224,19 @@ static zend_never_inline void php_json_scanner_check_string(php_json_scanner *s)
 					}
 					bytes = PHP_JSON_READ_4(p);
 				} while ((bytes & 0xf0c0c000) == 0xe0808000);
+			} else if ((bytes & 0xf8c0c0c0) == 0xf0808080) {
+				/* Four byte characters from U+10000 to U+10FFFF */
+				do {
+					const uint32_t range = bytes & 0x07300000;
+					if (UNEXPECTED(range == 0 || range > 0x04000000 || limit - p < 4)) {
+						goto done;
+					}
+					p += 4;
+					if (limit - p < 3) {
+						break;
+					}
+					bytes = PHP_JSON_READ_4(p);
+				} while ((bytes & 0xf8c0c0c0) == 0xf0808080);
 			} else {
 				break;
 			}
