@@ -39,22 +39,20 @@
 #define PHP_JSON_CONDITION_SET_AND_GOTO(condition) \
 	PHP_JSON_CONDITION_SET(condition); \
 	PHP_JSON_CONDITION_GOTO(condition)
-/* Skip the run of bytes inside a string that need no handling by the state machine
- * before (re)entering the first string pass. */
+/* Take what the first string pass can check without the state machine, then (re)enter it unless the
+ * string ends there. */
 #define PHP_JSON_CONDITION_GOTO_STR_P1() \
 	do { \
 		s->cursor = php_json_skip_plain_string_bytes(s->cursor, s->limit); \
+		if (s->cursor < s->limit && (*s->cursor >= 0x80 || *s->cursor == '\\')) { \
+			php_json_scanner_check_string(s); \
+		} \
+		if (EXPECTED(s->cursor < s->limit && *s->cursor == '"')) { \
+			s->cursor++; \
+			goto string_end; \
+		} \
 		PHP_JSON_CONDITION_GOTO(STR_P1); \
 	} while (0)
-#define PHP_JSON_CONDITION_GOTO_STR_P2() \
-	do { \
-		if (s->utf8_invalid) { \
-			PHP_JSON_CONDITION_GOTO(STR_P2_BIN); \
-		} else { \
-			s->cursor = php_json_skip_valid_string_bytes(s->cursor, s->limit); \
-			PHP_JSON_CONDITION_GOTO(STR_P2_UTF); \
-		} \
-	} while(0)
 
 
 #define PHP_JSON_SCANNER_COPY_ESC() php_json_scanner_copy_string(s, 0)
@@ -109,15 +107,10 @@ static zend_always_inline php_json_ctype *php_json_skip_plain_string_bytes(
 	return p;
 }
 
-/* The same for the second pass. The string is known to be valid by then, so only '"' and '\\'
- * matter and multibyte characters can be skipped too. Looks two bytes ahead first, because text
- * made of \u escapes has only single spaces and the like between them. */
-static zend_always_inline php_json_ctype *php_json_skip_valid_string_bytes(
-		php_json_ctype *p, const php_json_ctype *limit)
+/* The same for a string that passed the first pass, where only '"' and '\\' matter. */
+static zend_always_inline const php_json_ctype *php_json_skip_valid_string_bytes(
+		const php_json_ctype *p, const php_json_ctype *limit)
 {
-	if (limit - p < 2 || p[0] == '"' || p[0] == '\\' || p[1] == '"' || p[1] == '\\') {
-		return p;
-	}
 #ifdef __SSE2__
 	const __m128i quote = _mm_set1_epi8('"');
 	const __m128i backslash = _mm_set1_epi8('\\');
@@ -132,7 +125,7 @@ static zend_always_inline php_json_ctype *php_json_skip_valid_string_bytes(
 		p += 16;
 	}
 #endif
-	while (p < limit && *p != '"' && *p != '\\') {
+	while (*p != '"' && *p != '\\') {
 		p++;
 	}
 	return p;
@@ -165,6 +158,163 @@ static int php_json_ucs2_to_int_ex(php_json_scanner *s, int size, int start)
 static int php_json_ucs2_to_int(php_json_scanner *s, int size)
 {
 	return php_json_ucs2_to_int_ex(s, size, 1);
+}
+
+/* Value of the four hexadecimal digits at p, or a negative number if they are not all digits */
+static zend_always_inline int php_json_hex4_to_int(const php_json_ctype *p)
+{
+#define X16 -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+	static const signed char hex[256] = {
+		X16, X16, X16,
+		0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, -1, -1, -1, -1,
+		-1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+		X16,
+		-1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+		X16, X16, X16, X16, X16, X16, X16, X16, X16
+	};
+#undef X16
+	const int a = hex[p[0]], b = hex[p[1]], c = hex[p[2]], d = hex[p[3]];
+
+	if (UNEXPECTED((a | b | c | d) < 0)) {
+		return -1;
+	}
+	return (a << 12) | (b << 8) | (c << 4) | d;
+}
+
+#define PHP_JSON_READ_4(p) \
+	(((uint32_t) (p)[0] << 24) | ((uint32_t) (p)[1] << 16) | ((uint32_t) (p)[2] << 8) | (p)[3])
+
+/* First string pass: move the cursor over everything that is valid and simple. It stops in front of
+ * whatever is left to the state machine: the closing quote, errors, four byte characters and
+ * surrogates. */
+static zend_never_inline void php_json_scanner_check_string(php_json_scanner *s)
+{
+	php_json_ctype *p = s->cursor;
+	const php_json_ctype *limit = s->limit;
+
+	/* The string is followed by a NUL byte, so four bytes can be read when there are three left. */
+	while (limit - p >= 3) {
+		if (*p >= 0x80) {
+			uint32_t bytes = PHP_JSON_READ_4(p);
+			if ((bytes & 0xe0c00000) == 0xc0800000) {
+				/* Two byte characters, two at a time where possible. 0xc0 and 0xc1 are invalid. */
+				do {
+					if (UNEXPECTED(!(bytes & 0x1e000000))) {
+						goto done;
+					}
+					if ((bytes & 0x0000e0c0) != 0x0000c080 || !(bytes & 0x00001e00)) {
+						p += 2;
+						break;
+					}
+					p += 4;
+					if (limit - p < 3) {
+						break;
+					}
+					bytes = PHP_JSON_READ_4(p);
+				} while ((bytes & 0xe0c00000) == 0xc0800000);
+			} else if ((bytes & 0xf0c0c000) == 0xe0808000) {
+				/* Three byte characters. Overlong forms and surrogates are invalid. */
+				do {
+					const uint32_t range = bytes & 0x0f200000;
+					if (UNEXPECTED(range == 0 || range == 0x0d200000)) {
+						goto done;
+					}
+					p += 3;
+					if (limit - p < 3) {
+						break;
+					}
+					bytes = PHP_JSON_READ_4(p);
+				} while ((bytes & 0xf0c0c000) == 0xe0808000);
+			} else {
+				break;
+			}
+		} else if (*p == '\\') {
+			if (p[1] != 'u') {
+				if (p[1] != '"' && p[1] != '/' && p[1] != '\\' && p[1] != 'n' && p[1] != 'r'
+						&& p[1] != 't' && p[1] != 'b' && p[1] != 'f') {
+					break;
+				}
+				s->str_esc++;
+				p = php_json_skip_plain_string_bytes(p + 2, limit);
+				continue;
+			}
+			if (limit - p < 6) {
+				break;
+			}
+			const int code = php_json_hex4_to_int(p + 2);
+			if (code < 0 || (code & 0xf800) == 0xd800) {
+				break;
+			}
+			s->str_esc += code < 0x80 ? 5 : (code < 0x800 ? 4 : 3);
+			p += 6;
+		} else if (*p == '"' || *p < 0x20) {
+			break;
+		} else {
+			p = php_json_skip_plain_string_bytes(p + 1, limit);
+		}
+	}
+done:
+	s->cursor = p;
+}
+
+/* Second string pass for a string without invalid UTF-8: copy it to dst and decode the escapes, all
+ * of which the first pass has checked. Leaves the cursor behind the closing quote. */
+static void php_json_scanner_decode_string(php_json_scanner *s, php_json_ctype *dst)
+{
+	const php_json_ctype *p = s->str_start;
+
+	while (true) {
+		if (*p != '\\') {
+			const php_json_ctype *start = p;
+			p = php_json_skip_valid_string_bytes(p, s->limit);
+			const size_t len = p - start;
+			if (len < 8) {
+				for (size_t i = 0; i < len; i++) {
+					dst[i] = start[i];
+				}
+			} else {
+				memcpy(dst, start, len);
+			}
+			dst += len;
+			if (*p == '"') {
+				break;
+			}
+		}
+		if (p[1] == 'u') {
+			unsigned int code = php_json_hex4_to_int(p + 2);
+			p += 6;
+			if (code < 0x80) {
+				*dst++ = (php_json_ctype) code;
+			} else if (code < 0x800) {
+				*dst++ = (php_json_ctype) (0xc0 | (code >> 6));
+				*dst++ = (php_json_ctype) (0x80 | (code & 0x3f));
+			} else if ((code & 0xf800) != 0xd800) {
+				*dst++ = (php_json_ctype) (0xe0 | (code >> 12));
+				*dst++ = (php_json_ctype) (0x80 | ((code >> 6) & 0x3f));
+				*dst++ = (php_json_ctype) (0x80 | (code & 0x3f));
+			} else {
+				code = 0x10000 + ((code & 0x3ff) << 10) + (php_json_hex4_to_int(p + 2) & 0x3ff);
+				p += 6;
+				*dst++ = (php_json_ctype) (0xf0 | (code >> 18));
+				*dst++ = (php_json_ctype) (0x80 | ((code >> 12) & 0x3f));
+				*dst++ = (php_json_ctype) (0x80 | ((code >> 6) & 0x3f));
+				*dst++ = (php_json_ctype) (0x80 | (code & 0x3f));
+			}
+		} else {
+			switch (p[1]) {
+				case 'b': *dst++ = '\b'; break;
+				case 'f': *dst++ = '\f'; break;
+				case 'n': *dst++ = '\n'; break;
+				case 'r': *dst++ = '\r'; break;
+				case 't': *dst++ = '\t'; break;
+				default:
+					ZEND_ASSERT(p[1] == '"' || p[1] == '\\' || p[1] == '/');
+					*dst++ = p[1];
+			}
+			p += 2;
+		}
+	}
+	s->cursor = (php_json_ctype *) p + 1;
 }
 
 void php_json_scanner_init(php_json_scanner *s, const char *str, size_t str_len, int options)
@@ -322,19 +472,19 @@ std:
 	}
 	<STR_P1>UTF16_1          {
 		s->str_esc += 5;
-		PHP_JSON_CONDITION_GOTO(STR_P1);
+		PHP_JSON_CONDITION_GOTO_STR_P1();
 	}
 	<STR_P1>UTF16_2          {
 		s->str_esc += 4;
-		PHP_JSON_CONDITION_GOTO(STR_P1);
+		PHP_JSON_CONDITION_GOTO_STR_P1();
 	}
 	<STR_P1>UTF16_3          {
 		s->str_esc += 3;
-		PHP_JSON_CONDITION_GOTO(STR_P1);
+		PHP_JSON_CONDITION_GOTO_STR_P1();
 	}
 	<STR_P1>UTF16_4          {
 		s->str_esc += 8;
-		PHP_JSON_CONDITION_GOTO(STR_P1);
+		PHP_JSON_CONDITION_GOTO_STR_P1();
 	}
 	<STR_P1>UCS2             {
 		s->errcode = PHP_JSON_ERROR_UTF16;
@@ -350,7 +500,9 @@ std:
 	}
 	<STR_P1>["]              {
 		zend_string *str;
-		size_t len = (size_t)(s->cursor - s->str_start - s->str_esc - 1 + s->utf8_invalid_count);
+		size_t len;
+string_end:
+		len = (size_t)(s->cursor - s->str_start - s->str_esc - 1 + s->utf8_invalid_count);
 		if (len == 0) {
 			PHP_JSON_CONDITION_SET(JS);
 			ZVAL_EMPTY_STRING(&s->value);
@@ -363,21 +515,21 @@ std:
 		}
 		ZSTR_VAL(str)[len] = '\0';
 		ZVAL_STR(&s->value, str);
-		if (s->str_esc || s->utf8_invalid) {
+		if (UNEXPECTED(s->utf8_invalid)) {
 			s->pstr = (php_json_ctype *) Z_STRVAL(s->value);
 			s->cursor = s->str_start;
-			PHP_JSON_CONDITION_GOTO_STR_P2();
+			PHP_JSON_CONDITION_SET_AND_GOTO(STR_P2_BIN);
+		} else if (s->str_esc) {
+			php_json_scanner_decode_string(s, (php_json_ctype *) Z_STRVAL(s->value));
+			PHP_JSON_CONDITION_SET(JS);
+			return PHP_JSON_T_STRING;
 		} else {
 			memcpy(Z_STRVAL(s->value), s->str_start, len);
 			PHP_JSON_CONDITION_SET(JS);
 			return PHP_JSON_T_STRING;
 		}
 	}
-	<STR_P1>UTF8_1           { PHP_JSON_CONDITION_GOTO_STR_P1(); }
-	<STR_P1>UTF8_2|UTF8_3|UTF8_4 {
-		/* Stay in the state machine: it handles runs of multibyte characters efficiently. */
-		PHP_JSON_CONDITION_GOTO(STR_P1);
-	}
+	<STR_P1>UTF8             { PHP_JSON_CONDITION_GOTO_STR_P1(); }
 	<STR_P1>ANY              {
 		if (s->options & (PHP_JSON_INVALID_UTF8_IGNORE | PHP_JSON_INVALID_UTF8_SUBSTITUTE)) {
 			if (s->options & PHP_JSON_INVALID_UTF8_SUBSTITUTE) {
@@ -395,31 +547,31 @@ std:
 		s->errcode = PHP_JSON_ERROR_UTF8;
 		return PHP_JSON_T_ERROR;
 	}
-	<STR_P2_UTF,STR_P2_BIN>UTF16_1             {
+	<STR_P2_BIN>UTF16_1             {
 		int utf16 = php_json_ucs2_to_int(s, 2);
 		PHP_JSON_SCANNER_COPY_UTF();
 		*(s->pstr++) = (unsigned char) utf16;
 		s->str_start = s->cursor;
-		PHP_JSON_CONDITION_GOTO_STR_P2();
+		PHP_JSON_CONDITION_GOTO(STR_P2_BIN);
 	}
-	<STR_P2_UTF,STR_P2_BIN>UTF16_2             {
+	<STR_P2_BIN>UTF16_2             {
 		int utf16 = php_json_ucs2_to_int(s, 3);
 		PHP_JSON_SCANNER_COPY_UTF();
 		*(s->pstr++) = (unsigned char) (0xc0 | (utf16 >> 6));
 		*(s->pstr++) = (unsigned char) (0x80 | (utf16 & 0x3f));
 		s->str_start = s->cursor;
-		PHP_JSON_CONDITION_GOTO_STR_P2();
+		PHP_JSON_CONDITION_GOTO(STR_P2_BIN);
 	}
-	<STR_P2_UTF,STR_P2_BIN>UTF16_3             {
+	<STR_P2_BIN>UTF16_3             {
 		int utf16 = php_json_ucs2_to_int(s, 4);
 		PHP_JSON_SCANNER_COPY_UTF();
 		*(s->pstr++) = (unsigned char) (0xe0 | (utf16 >> 12));
 		*(s->pstr++) = (unsigned char) (0x80 | ((utf16 >> 6) & 0x3f));
 		*(s->pstr++) = (unsigned char) (0x80 | (utf16 & 0x3f));
 		s->str_start = s->cursor;
-		PHP_JSON_CONDITION_GOTO_STR_P2();
+		PHP_JSON_CONDITION_GOTO(STR_P2_BIN);
 	}
-	<STR_P2_UTF,STR_P2_BIN>UTF16_4             {
+	<STR_P2_BIN>UTF16_4             {
 		int utf32, utf16_hi, utf16_lo;
 		utf16_hi = php_json_ucs2_to_int(s, 4);
 		utf16_lo = php_json_ucs2_to_int_ex(s, 4, 7);
@@ -430,9 +582,9 @@ std:
 		*(s->pstr++) = (unsigned char) (0x80 | ((utf32 >> 6) & 0x3f));
 		*(s->pstr++) = (unsigned char) (0x80 | (utf32 & 0x3f));
 		s->str_start = s->cursor;
-		PHP_JSON_CONDITION_GOTO_STR_P2();
+		PHP_JSON_CONDITION_GOTO(STR_P2_BIN);
 	}
-	<STR_P2_UTF,STR_P2_BIN>ESCPREF          {
+	<STR_P2_BIN>ESCPREF          {
 		unsigned char esc;
 		PHP_JSON_SCANNER_COPY_ESC();
 		switch (*s->cursor) {
@@ -462,9 +614,9 @@ std:
 		*(s->pstr++) = esc;
 		++YYCURSOR;
 		s->str_start = s->cursor;
-		PHP_JSON_CONDITION_GOTO_STR_P2();
+		PHP_JSON_CONDITION_GOTO(STR_P2_BIN);
 	}
-	<STR_P2_UTF,STR_P2_BIN>["] => JS        {
+	<STR_P2_BIN>["] => JS        {
 		PHP_JSON_SCANNER_COPY_ESC();
 		return PHP_JSON_T_STRING;
 	}
@@ -481,7 +633,6 @@ std:
 		}
 		PHP_JSON_CONDITION_GOTO(STR_P2_BIN);
 	}
-	<STR_P2_UTF>ANY          { PHP_JSON_CONDITION_GOTO(STR_P2_UTF); }
 
 	<*>ANY                   {
 		s->errcode = PHP_JSON_ERROR_SYNTAX;
