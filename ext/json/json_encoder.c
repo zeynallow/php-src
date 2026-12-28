@@ -363,6 +363,14 @@ static zend_result php_json_encode_array(smart_str *buf, zval *val, int options,
 }
 /* }}} */
 
+/* Bytes that need handling when encoding a string. & ' < > only do when a JSON_HEX_* option may
+ * escape them, which is what the second map is for. */
+static const uint32_t php_json_charmaps[2][8] = {
+	{0xffffffff, 0x00008004, 0x10000000, 0x00000000,
+		0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff},
+	{0xffffffff, 0x500080c4, 0x10000000, 0x00000000,
+		0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff}};
+
 #ifdef __SSE2__
 /* Number of leading bytes of s that are copied verbatim, looking at whole blocks of 16 only. The
  * caller handles the rest one by one, so short strings do not pay for this. & ' < > only count as
@@ -389,6 +397,34 @@ static zend_always_inline size_t php_json_verbatim_ascii_blocks(const char *s, s
 			return i + zend_ulong_ntz((zend_ulong) mask);
 		}
 		i += 16;
+	}
+	return i;
+}
+#else
+/* The same without SSE2, for the map without & ' < >: look at a machine word at a time, then finish
+ * the run byte by byte. Each test sets the high bit of the bytes it matches. A borrow can also set it
+ * in a byte above a match, which does not matter as only zero or not zero is used. Kept out of line,
+ * so that the loop for short runs stays small. */
+static zend_never_inline size_t php_json_verbatim_ascii_len(const char *s, size_t len)
+{
+#define PHP_JSON_WORD(c) ((size_t) -1 / 0xff * (c))
+#define PHP_JSON_WORD_HAS(w, c) \
+	((((w) ^ PHP_JSON_WORD(c)) - PHP_JSON_WORD(0x01)) & ~((w) ^ PHP_JSON_WORD(c)))
+	size_t i = 0;
+	while (len - i >= sizeof(size_t)) {
+		size_t w;
+		memcpy(&w, s + i, sizeof(w));
+		const size_t special = w | (w - PHP_JSON_WORD(0x20))
+			| PHP_JSON_WORD_HAS(w, '"') | PHP_JSON_WORD_HAS(w, '/') | PHP_JSON_WORD_HAS(w, '\\');
+		if (special & PHP_JSON_WORD(0x80)) {
+			break;
+		}
+		i += sizeof(size_t);
+	}
+#undef PHP_JSON_WORD_HAS
+#undef PHP_JSON_WORD
+	while (i < len && !ZEND_BIT_TEST(php_json_charmaps[0], (unsigned char) s[i])) {
+		i++;
 	}
 	return i;
 }
@@ -463,14 +499,8 @@ static zend_always_inline zend_result php_json_escape_string_ex(
 
 	pos = 0;
 
-	/* Only treat & ' < > as special if they may have to be escaped */
-	static const uint32_t charmaps[2][8] = {
-		{0xffffffff, 0x00008004, 0x10000000, 0x00000000,
-			0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff},
-		{0xffffffff, 0x500080c4, 0x10000000, 0x00000000,
-			0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff}};
 	const bool hex = (options & (PHP_JSON_HEX_TAG | PHP_JSON_HEX_AMP | PHP_JSON_HEX_APOS)) != 0;
-	const uint32_t *charmap = charmaps[hex];
+	const uint32_t *charmap = php_json_charmaps[hex];
 
 	do {
 
@@ -481,6 +511,19 @@ static zend_always_inline zend_result php_json_escape_string_ex(
 #ifdef __SSE2__
 			if (len >= 16 && !ZEND_BIT_TEST(charmap, (unsigned char) s[pos])) {
 				verbatim = php_json_verbatim_ascii_blocks(s + pos, len, hex);
+				pos += verbatim;
+				len -= verbatim;
+			}
+#else
+			if (hex) {
+				while (len && !ZEND_BIT_TEST(charmap, (unsigned char) s[pos])) {
+					pos++;
+					len--;
+				}
+			/* Runs of a few bytes are common, e.g. a space between two non-Latin words. */
+			} else if (len >= sizeof(size_t) && !ZEND_BIT_TEST(charmap, (unsigned char) s[pos])
+					&& !ZEND_BIT_TEST(charmap, (unsigned char) s[pos + 3])) {
+				verbatim = php_json_verbatim_ascii_len(s + pos, len);
 				pos += verbatim;
 				len -= verbatim;
 			}
